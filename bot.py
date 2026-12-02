@@ -469,6 +469,8 @@ async def run(config: Config) -> None:
         use_browser=config.avito_use_browser,
         browser_headless=config.avito_browser_headless,
         browser_profile=str(config.avito_browser_profile),
+        browser_block_images=config.avito_browser_block_images,
+        browser_max_minutes=config.avito_browser_max_minutes,
         all_russia=config.avito_all_russia,
         state_path=str(config.avito_state_path),
         watch_reload=config.avito_reload_seconds,

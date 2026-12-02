@@ -121,6 +121,8 @@ class Config:
     avito_usque_path: str | None
     avito_use_browser: bool
     avito_browser_headless: bool
+    avito_browser_block_images: bool
+    avito_browser_max_minutes: float
     avito_browser_profile: Path
     avito_all_russia: bool
     avito_state_path: Path
@@ -219,7 +221,9 @@ def load_config() -> Config:
         ),
         avito_usque_path=os.getenv("AVITO_USQUE_PATH", "").strip() or None,
         avito_use_browser=_env_bool("AVITO_USE_BROWSER", True),
-        avito_browser_headless=_env_bool("AVITO_BROWSER_HEADLESS", False),
+        avito_browser_headless=_env_bool("AVITO_BROWSER_HEADLESS", True),
+        avito_browser_block_images=_env_bool("AVITO_BROWSER_BLOCK_IMAGES", True),
+        avito_browser_max_minutes=_env_float("AVITO_BROWSER_MAX_MINUTES", 180.0, 0.0),
         avito_browser_profile=_path_from_env(
             "AVITO_BROWSER_PROFILE", BASE_DIR / "data" / "browser_profile"
         ),

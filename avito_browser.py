@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import platform
+import time
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -20,10 +22,31 @@ logger = logging.getLogger(__name__)
 
 AVITO_HOME = "https://www.avito.ru/"
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+UA_PLATFORMS = {
+    "Windows": "Windows NT 10.0; Win64; x64",
+    "Darwin": "Macintosh; Intel Mac OS X 10_15_7",
+    "Linux": "X11; Linux x86_64",
+}
+
+UA_TEMPLATE = (
+    "Mozilla/5.0 ({platform}) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/{version} Safari/537.36"
 )
+
+
+def user_agent(chrome_version: str | None = None) -> str:
+    """UA, согласованный с реальной версией Chromium.
+
+    Принудительная подмена версии (раньше — жёсткий Chrome/131) при обновлении
+    бинарника Playwright создаёт рассогласование UA и Client Hints — типичный
+    признак автоматизации для антибота.
+    """
+    major = str(chrome_version or "").split(".")[0]
+    if not major.isdigit():
+        major = "142"
+    system = UA_PLATFORMS.get(platform.system(), "Windows NT 10.0; Win64; x64")
+    return UA_TEMPLATE.format(platform=system, version=f"{major}.0.0.0")
+
 
 # Скрываем типичные признаки автоматизации.
 STEALTH_SCRIPT = """
@@ -204,20 +227,56 @@ class AvitoBrowser:
         profile_dir: str | Path | None = None,
         proxy: str | None = None,
         timeout_ms: int = 45000,
-        block_images: bool = False,
+        block_images: bool = True,
+        max_age_minutes: float = 180.0,
     ) -> None:
         self._headless = headless
         self._profile_dir = str(profile_dir) if profile_dir else None
         self._proxy = proxy or None
         self._timeout_ms = max(15000, int(timeout_ms))
         self._block_images = block_images
+        self._max_age_seconds = (
+            max(10.0, float(max_age_minutes)) * 60.0 if max_age_minutes > 0 else 0.0
+        )
         self._pw = None
         self._context = None
         self._page = None
         self._detail_page = None
         self._warmed = False
+        self._started_at: float | None = None
+        self._chrome_version: str | None = None
         self._start_lock = asyncio.Lock()
         self._page_lock = asyncio.Lock()
+
+    def user_agent(self) -> str:
+        """UA в тон реальной версии Chromium в этом профиле запуска."""
+        return user_agent(self._chrome_version)
+
+    async def _launch(self, launch_kwargs: dict, viewport) -> None:
+        """Запуск с постоянным профилем либо чистым контекстом."""
+        if self._profile_dir:
+            Path(self._profile_dir).mkdir(parents=True, exist_ok=True)
+            return await self._pw.chromium.launch_persistent_context(
+                self._profile_dir,
+                user_agent=self.user_agent(),
+                locale="ru-RU",
+                viewport=viewport,
+                **launch_kwargs,
+            )
+        browser = await self._pw.chromium.launch(**launch_kwargs)
+        return await browser.new_context(
+            user_agent=self.user_agent(),
+            locale="ru-RU",
+            viewport=viewport,
+        )
+
+    async def _stop_playwright(self) -> None:
+        pw, self._pw = self._pw, None
+        if pw is not None:
+            try:
+                await pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
 
     async def start(self) -> None:
         if self._context is not None:
@@ -229,40 +288,62 @@ class AvitoBrowser:
 
     async def _start_locked(self) -> None:
         self._pw = await async_playwright().start()
+        try:
+            # Например: "159.0.8154.6" — из неё строим согласованный UA.
+            raw_version = str(getattr(self._pw.chromium, "version", "") or "")
+            self._chrome_version = raw_version.removeprefix("Chrome/")
+        except Exception:  # noqa: BLE001
+            self._chrome_version = None
+        args = [
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--mute-audio",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--lang=ru-RU",
+            # Экономия памяти/CPU: не плодим лишние процессы, кэш, GPU, апдейты.
+            "--disable-gpu",
+            "--disable-software-rasterizer",
+            "--renderer-process-limit=2",
+            "--js-flags=--max-old-space-size=384",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-component-update",
+            "--disable-breakpad",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-features=TranslateUI,CalculateNativeWinOcclusion,BackForwardCache",
+        ]
+        if not self._headless:
+            args.append("--start-maximized")
         launch_kwargs: dict = {
             "headless": self._headless,
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--mute-audio",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--lang=ru-RU",
-            ],
+            "args": args,
         }
-        if not self._headless:
-            launch_kwargs["args"].append("--start-maximized")
+        if self._headless:
+            # «Новый» headless на полном бинарнике Chromium: детектится как
+            # обычный браузер, при этом окна нет и ресурсов уходит меньше.
+            launch_kwargs["channel"] = "chromium"
         proxy = playwright_proxy(self._proxy)
         if proxy:
             launch_kwargs["proxy"] = proxy
         viewport = None if not self._headless else {"width": 1366, "height": 768}
-        if self._profile_dir:
-            Path(self._profile_dir).mkdir(parents=True, exist_ok=True)
-            self._context = await self._pw.chromium.launch_persistent_context(
-                self._profile_dir,
-                user_agent=USER_AGENT,
-                locale="ru-RU",
-                viewport=viewport,
-                **launch_kwargs,
-            )
-        else:
-            browser = await self._pw.chromium.launch(**launch_kwargs)
-            self._context = await browser.new_context(
-                user_agent=USER_AGENT,
-                locale="ru-RU",
-                viewport=viewport,
-            )
+        started = time.monotonic()
+        try:
+            self._context = await self._launch(launch_kwargs, viewport)
+        except Exception as exc:  # noqa: BLE001
+            # channel="chromium" есть не во всех установках Playwright —
+            # откатываемся на обычный headless.
+            if launch_kwargs.pop("channel", None) is not None:
+                logger.warning(
+                    "Avito: новый headless недоступен (%s), запускаю обычный", exc
+                )
+                self._context = await self._launch(launch_kwargs, viewport)
+            else:
+                await self._stop_playwright()
+                raise
+        self._started_at = started
         await self._context.add_init_script(STEALTH_SCRIPT)
         self._context.set_default_timeout(self._timeout_ms)
         logger.info(
@@ -293,6 +374,15 @@ class AvitoBrowser:
 
     async def _ready_page(self):
         """Страница под уже взятым _page_lock."""
+        if (
+            self._max_age_seconds
+            and self._started_at is not None
+            and time.monotonic() - self._started_at > self._max_age_seconds
+        ):
+            # Долгоживущий Chromium накапливает память; плановая пересборка
+            # между проверками дешевле, чем растущий RSS и подтормаживания.
+            logger.info("Avito: плановый перезапуск браузера (экономия памяти)")
+            await self.close()
         await self.start()
         if self._page is None or self._page.is_closed():
             self._page = await self._new_page()
@@ -719,7 +809,7 @@ class AvitoBrowser:
                 url,
                 timeout=timeout_ms,
                 headers={
-                    "User-Agent": USER_AGENT,
+                    "User-Agent": self.user_agent(),
                     # JPEG/PNG вместо webp: webp Telegram превращает в стикер
                     # и не показывает подпись объявления.
                     "Accept": "image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5",
@@ -832,7 +922,7 @@ class AvitoBrowser:
                 url,
                 timeout=timeout_ms,
                 headers={
-                    "User-Agent": USER_AGENT,
+                    "User-Agent": self.user_agent(),
                     "Accept": (
                         "text/html,application/xhtml+xml,application/xml;q=0.9,"
                         "image/avif,image/webp,*/*;q=0.8"
@@ -904,3 +994,4 @@ class AvitoBrowser:
                 logger.debug("Avito: ошибка остановки Playwright", exc_info=True)
             self._pw = None
         self._warmed = False
+        self._started_at = None

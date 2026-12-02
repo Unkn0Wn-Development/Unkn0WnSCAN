@@ -1235,8 +1235,10 @@ class AvitoClient:
         fallback_direct: bool = True,
         location_id: str | None = None,
         use_browser: bool = False,
-        browser_headless: bool = False,
+        browser_headless: bool = True,
         browser_profile: str | None = None,
+        browser_block_images: bool = True,
+        browser_max_minutes: float = 180.0,
         all_russia: bool = False,
         state_path: str | None = None,
         watch_reload: float = 20.0,
@@ -1346,6 +1348,8 @@ class AvitoClient:
             "headless": browser_headless,
             "profile_dir": browser_profile,
             "timeout_ms": int(self._timeout * 1000),
+            "block_images": browser_block_images,
+            "max_age_minutes": browser_max_minutes,
         }
         self._last_profile_reset = 0.0
         self._state_path = Path(state_path) if state_path else None

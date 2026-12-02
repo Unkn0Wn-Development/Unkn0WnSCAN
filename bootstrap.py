@@ -137,22 +137,60 @@ def _playwright_browsers_dir() -> Path:
     return Path.home() / ".cache" / "ms-playwright"
 
 
-def _chromium_installed() -> bool:
+_CHROMIUM_BUILD_PROBE = (
+    "import json,pathlib,playwright;"
+    "root=pathlib.Path(playwright.__file__).parent;"
+    "f=next(iter(root.glob('**/browsers.json')),None);"
+    "d=json.loads(f.read_text(encoding='utf-8')) if f else None;"
+    "print(next((b['revision'] for b in (d or {}).get('browsers',[])"
+    "if b['name']=='chromium'),''))"
+)
+
+
+def _required_chromium_build(python: Path) -> int | None:
+    """Номер сборки Chromium, который ждёт установленная Playwright."""
+    try:
+        result = subprocess.run(
+            [str(python), "-c", _CHROMIUM_BUILD_PROBE],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=str(PROJECT_DIR),
+        )
+        value = result.stdout.strip().splitlines()[-1]
+        return int(value) if value.isdigit() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _chromium_installed(python: Path | None = None) -> bool:
+    """Есть ли бинарник Chromium ровно под текущую сборку Playwright."""
     root = _playwright_browsers_dir()
     if not root.exists():
         return False
-    patterns = (
-        "chromium-*/chrome-win/chrome.exe",
-        "chromium-*/chrome-linux/chrome",
-        "chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+    build = _required_chromium_build(python) if python else None
+    if build is None:
+        patterns = (
+            "chromium-*/chrome-win*/chrome.exe",
+            "chromium-*/chrome-linux*/chrome",
+            "chromium-*/chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+        )
+        return any(root.glob(pattern) for pattern in patterns)
+    chromium_dir = root / f"chromium-{build}"
+    if not chromium_dir.exists():
+        return False
+    exe_patterns = (
+        "chrome-win*/chrome.exe",
+        "chrome-linux*/chrome",
+        "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
     )
-    return any(root.glob(pattern) for pattern in patterns)
+    return any(chromium_dir.glob(pattern) for pattern in exe_patterns)
 
 
 def _ensure_chromium(python: Path) -> None:
-    if _chromium_installed():
+    if _chromium_installed(python):
         return
-    _say("Скачиваю Chromium для Playwright (один раз, ~150 МБ)…")
+    _say("Скачиваю Chromium для Playwright (один раз, ~170 МБ)…")
     code = subprocess.call(
         [str(python), "-m", "playwright", "install", "chromium"],
         cwd=str(PROJECT_DIR),
